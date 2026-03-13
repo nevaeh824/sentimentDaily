@@ -1,0 +1,226 @@
+# GMM-GARCH 期权定价模型 — 代码包流程说明
+
+## 一、数学模型概述
+
+该模型基于异质信念投资者框架，用 GMM 方法从期权隐含波动率截面数据中反推五个偏好参数  
+**Θ = (γ, ν₀, θ̄, ζ_θ, σ_θ)**。
+
+| 数学对象 | 含义 | 模型设定 |
+|---|---|---|
+| **Y_t** | 标的资产（SPX）价格 | 几何布朗运动（GBM） |
+| **θ_t** | 投资者市场情绪 | OU 过程（均值回复） |
+| **M_t** | 信念鞅 | 随机微分方程驱动 |
+| **ξ_j(Θ)** | 定价核（随机折现因子） | 由 γ、ν₀、M_t、R̃_M 构造 |
+| **Θ** | 待估参数（5个） | GMM 最小化 IV 均方误差 |
+
+**σ_Y、μ_Y**：每月滚动用历史 1250 个交易日窗口的 AR(1)-EGARCH(1,1) 模型估计，再折算为年化 GBM 参数，不参与 GMM 估计。
+
+---
+
+## 二、文件结构
+
+```
+0310test/
+├── pw.mat                        # 输入数据（期权+SPX收盘价+月度索引）
+├── GMM_garch.m                   # ★ 主函数 — 逐月循环，调度所有子模块
+├── simulate_paths_vec.m          # 子函数：蒙特卡洛 GBM 路径模拟
+├── obj_fun_iv_v3.m               # 子函数：GMM 目标函数（定价核 + 期权定价 + IV 误差）
+├── compute_iv_batch.m            # 子函数：BS 公式批量反推隐含波动率
+├── plotGMM.m                     # 独立绘图脚本
+├── GMM_Optimization_Results_V2.csv  # 输出结果（244个月的估计参数）
+├── fig1.fig / fig2.fig           # 输出图形
+└── 过程注释.md                   # 数学模型公式说明
+```
+
+---
+
+## 三、整体流程图
+
+```mermaid
+flowchart TD
+    A["📥 载入数据\npw.mat\n(options, spx, t_1/t_2/t_3)"] --> B
+
+    B["🔁 逐月循环 d = 1..244\n(1996-01 ~ 2016-04)"]
+
+    B --> C{"t_1/t_2/t_3 是否为 NaN?"}
+    C -- "是（跳过）" --> B
+    C -- "否" --> D
+
+    D["📊 提取当月数据\n- 近月期权矩阵 option_matrix_1\n- 次月期权矩阵 option_matrix_2\n- 当前收盘价 Y0"]
+
+    D --> E["📈 AR(1)-EGARCH(1,1) 估计\n滑动窗口 1250 个交易日日回报\n→ 预测均值 Y_F、方差 V_F"]
+
+    E --> F["🔧 折算 GBM 参数\nσ_Y = √(mean(V_F) × 252)\nμ_Y = mean(Y_F)×252 + 0.5×σ_Y²"]
+
+    F --> G["🎲 simulate_paths_vec\n蒙特卡洛模拟 200,000 条 GBM 路径\n→ spx_dist_1（近月终价分布）\n→ spx_dist_2（次月终价分布）"]
+
+    G --> H["🚀 数据上传 GPU\nZ1, Z2, spx_dist_1, spx_dist_2 → gpuArray"]
+
+    H --> I["⚙️ fmincon 优化\n初始值 x0 = [γ, ν₀, θ̄, ζ_θ, σ_θ]\n目标函数: obj_fun_iv_v3"]
+
+    I --> J["📋 保存结果\nresults 矩阵追加一行\n[d, x0, x_opt, fval, σ_Y, μ_Y, steps]"]
+
+    J --> B
+
+    B -- "d=244 完成" --> K["💾 写出 CSV\nGMM_Optimization_Results.csv"]
+    K --> L["🖼️ plotGMM.m\n（独立运行）读取 CSV 绘制时序图"]
+```
+
+---
+
+## 四、主函数 [GMM_garch.m](file:///c:/Users/chenyu/Desktop/0310test/GMM_garch.m) 详解
+
+### 4.1 初始化（循环前）
+
+| 变量 | 值 | 含义 |
+|---|---|---|
+| `N` | 244 | 总月数（1996-01 ~ 2016-04） |
+| `numPaths` | 200,000 | 蒙特卡洛路径数 |
+| `his_windows` | 1,250 | 历史滚动窗口（约5年交易日） |
+| `N_days_per_year` | 252 | 年化因子 |
+| `lb / ub` | [1,0,-5,0.001,0.001] / [15,1,5,1,1] | 参数搜索下/上界 |
+| `Mdl_Spec` | AR(1)+EGARCH(1,1) | ARIMA-GARCH 模型规格（循环外创建，节省时间） |
+
+### 4.2 逐月步骤（循环内）
+
+```
+Step 1  跳过 NaN 月份（某月仅有一个期权到期日时跳过）
+
+Step 2  匹配收盘价索引 j（用二分法找到 spx 中对应 options 日期的行号）
+
+Step 3  提取
+        option_matrix_1  = 近月所有期权行  [t_1(d) : t_2(d)-1, :]
+        option_matrix_2  = 次月所有期权行  [t_2(d) : t_3(d)-1, :]
+        Y0               = spx(j,2) 当日收盘价
+
+Step 4  计算时间步长
+        T_1 / T_2  = 日历天数转交易日数  ( ÷7×5 )
+        forecast_horizon = max(T_1, T_2)
+
+Step 5  ARIMA-EGARCH 估计（CPU）
+        price_window = spx[ j-1250 : j, 价格列 ]
+        log_returns  = log差分
+        EstMdl       = estimate(Mdl_Spec, log_returns)
+        [Y_F, V_F]   = forecast(EstMdl, forecast_horizon)
+
+Step 6  折算 GBM 参数
+        σ_Y = √( mean(V_F) × 252 )
+        μ_Y = mean(Y_F)×252 + 0.5×σ_Y²
+
+Step 7  Monte Carlo（CPU）
+        Z  = randn(max_steps, 200000)   共用随机数
+        spx_dist_1 = simulate_paths_vec(...)   近月终价 [1×200000]
+        spx_dist_2 = simulate_paths_vec(...)   次月终价 [1×200000]
+
+Step 8  上传 GPU
+        Z1_gpu, Z2_gpu, spx_dist_1_gpu, spx_dist_2_gpu
+
+Step 9  GMM 优化（GPU加速）
+        使用 fmincon 最小化 obj_fun_iv_v3，得到 x_opt = [γ*, ν₀*, θ̄*, ζ_θ*, σ_θ*]
+
+Step 10 追加结果行
+        [d, x0, x_opt, fval, σ_Y, μ_Y, steps]
+```
+
+---
+
+## 五、子函数详解
+
+### 5.1 [simulate_paths_vec.m](file:///c:/Users/chenyu/Desktop/0310test/simulate_paths_vec.m) — GBM 路径模拟
+
+**输入**：`Y0, num_steps, numPaths, mu_Y, sigma_Y, dt, Z`（预生成的随机数矩阵）
+
+**输出**：`spx_final`（大小 `[1 × numPaths]`，每条路径的到期终价）
+
+**核心公式（离散 GBM）**：
+
+$$Y_{i+1} = Y_i \cdot \exp\!\left(\left(\mu_Y - \tfrac{1}{2}\sigma_Y^2\right)\Delta t + \sigma_Y\sqrt{\Delta t}\,Z_i\right)$$
+
+用 `cumsum` 累加对数增量后一次性 `exp`，完全向量化，无循环。
+
+---
+
+### 5.2 [obj_fun_iv_v3.m](file:///c:/Users/chenyu/Desktop/0310test/obj_fun_iv_v3.m) — GMM 目标函数（核心）
+
+**输入**：当前参数 `[γ, ν₀, θ̄, ζ_θ, σ_θ]` + 两组期权矩阵 + 两组 GPU 路径分布
+
+**计算流程**：
+
+```
+① 模拟情绪过程 θ_t（OU 离散化）
+   θ_{i+1} = θ̄ + (θ_i - θ̄)e^{-ζΔt} + σ_θ·√((1-e^{-2ζΔt})/(2ζ))·Z_i
+   用 filter() 向量化实现递归
+
+② 模拟信念鞅 M_t
+   log M_{i+1} = log M_i + θ_i·dω_i - 0.5·θ_i²·Δt
+   用 cumsum() 向量化
+
+③ 构造定价核 m（随机折现因子）
+   p = (γ-1)/(2γ-1)
+   未归一化 SDF = (1/R̃_M) × [(1-ν₀)·M_T^p + ν₀·M_T^(1-p)]
+   归一化：乘以 e^{-rf·T} / E[未归一化 SDF]
+
+④ 计算模型期权价格（GPU 矩阵乘法）
+   Call: E[m · max(S_T - K, 0)]
+   Put:  E[m · max(K - S_T, 0)]
+
+⑤ 反推模型隐含波动率
+   调用 compute_iv_batch → blsimpv（Black-Scholes 数值求根）
+
+⑥ 计算目标函数（均方误差）
+   L = (1/N) · Σ (IV_model - IV_market)² / n_options
+```
+
+---
+
+### 5.3 [compute_iv_batch.m](file:///c:/Users/chenyu/Desktop/0310test/compute_iv_batch.m) — 批量 IV 反推
+
+**输入**：期权矩阵 + 模型价格向量
+
+**输出**：隐含波动率向量（`NaN` 表示无法收敛）
+
+使用 MATLAB 内置 `blsimpv` 函数批量反推，Call/Put 分别处理，单次向量调用效率极高。
+
+---
+
+### 5.4 [plotGMM.m](file:///c:/Users/chenyu/Desktop/0310test/plotGMM.m) — 结果可视化（独立脚本）
+
+读取 [GMM_Optimization_Results_V2.csv](file:///c:/Users/chenyu/Desktop/0310test/GMM_Optimization_Results_V2.csv)，绘制 **5 个参数 + 1 个拟合误差**共 6 张时序图（3×2 布局），时间跨度 1996-01 至 2016-04。图中标注参数均值线、上下约束边界。
+
+---
+
+## 六、数据结构说明（[pw.mat](file:///c:/Users/chenyu/Desktop/0310test/pw.mat)）
+
+| 变量 | 维度 | 内容 |
+|---|---|---|
+| `options` | M × 15 | 期权数据：日期, 到期日, C/P标志, 行权价, 买价, 卖价, 标的价格, 股息率, 无风险利率, 到期天数, 均价, ATM行权价, ATM价格, 期限标识(1/2), 市场IV |
+| `spx` | N × 3 | SPX日数据：日期, 收盘价, 日收益率 |
+| `t_1` | 244×1 | 各月近月期权在 options 中的起始行索引 |
+| `t_2` | 244×1 | 各月次月期权起始行索引 |
+| `t_3` | 244×1 | 下个月近月期权起始行索引（用于切片本月次月期权的结束位置） |
+
+---
+
+## 七、输出结果（CSV）列说明
+
+| 列名 | 含义 |
+|---|---|
+| `d` | 月份序号（1=1996-01） |
+| `gamma0_init` ~ `sigma_theta_init` | 初始参数 x0 |
+| `gamma0_opt` ~ `sigma_theta_opt` | GMM 最优化估计值 Θ* |
+| `fval` | 目标函数最小值（IV 均方误差） |
+| `sigma_Y` / `mu_Y` | 当月 EGARCH 估计的 GBM 波动率/漂移率 |
+| `steps` | 本月蒙特卡洛步数 |
+
+---
+
+## 八、关键设计决策
+
+> [!NOTE]
+> **随机数共享**：近月和次月路径共用同一批随机数矩阵 `Z`，近月取前 `T_1` 行，次月取前 `T_2` 行，保证路径一致性并节省内存。
+
+> [!TIP]
+> **GPU 加速边界**：EGARCH 估计（CPU 串行）→ 路径模拟（CPU 向量化）→ 上传 GPU → 定价核计算和期权定价（GPU 并行）→ IV 反推（CPU `blsimpv`）→ 目标函数聚合（CPU）。
+
+> [!IMPORTANT]
+> **σ_Y、μ_Y 不是 GMM 待估参数**：两者由 EGARCH 模型单独估计，固定后再传入 `obj_fun_iv_v3`，GMM 只估计偏好参数 Θ = (γ, ν₀, θ̄, ζ_θ, σ_θ)。
